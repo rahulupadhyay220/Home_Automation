@@ -14,6 +14,7 @@ from supabase import create_client
 from supabase.lib.client_options import SyncClientOptions
 
 if __package__:
+    from .env_loader import load_local_env
     from .auth_service import (
         AuthSession,
         SupabaseConfig,
@@ -36,6 +37,7 @@ if __package__:
         save_session,
     )
 else:
+    from env_loader import load_local_env
     from auth_service import (
         AuthSession,
         SupabaseConfig,
@@ -57,6 +59,8 @@ else:
         new_session_id,
         save_session,
     )
+
+load_local_env()
 
 logger = logging.getLogger(__name__)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -617,6 +621,16 @@ def _supabase_config() -> tuple[SupabaseConfig, str]:
     return SupabaseConfig(url=url, anon_key=anon_key), service_role_key
 
 
+def create_admin_client():
+    """Create a privileged server-side Supabase client using the service-role key."""
+    url = os.getenv("SUPABASE_URL", "").strip()
+    service_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not url or not service_key:
+        raise RuntimeError("Supabase credentials missing")
+    options = SyncClientOptions(auto_refresh_token=False, persist_session=False)
+    return create_client(url, service_key, options=options)
+
+
 def _require_super_admin(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> str:
@@ -636,7 +650,7 @@ def create_admin_user(
     request: AdminCreateRequest,
     actor_access_token: str = Depends(_require_super_admin),
 ) -> AdminProfileResponse:
-    config, service_role_key = _supabase_config()
+    config, _ = _supabase_config()
     clean_name = _clean_admin_name(request.full_name)
     clean_email = request.email.strip().lower()
     if not _valid_admin_name(clean_name):
@@ -646,8 +660,7 @@ def create_admin_user(
     if not _valid_email(clean_email):
         raise HTTPException(status_code=422, detail="Enter a valid email address.")
 
-    options = SyncClientOptions(auto_refresh_token=False, persist_session=False)
-    service_client = create_client(config.url, service_role_key, options=options)
+    service_client = create_admin_client()
     try:
         auth_response = service_client.auth.admin.create_user(
             {

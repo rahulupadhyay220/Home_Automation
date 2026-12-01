@@ -25,6 +25,13 @@ except ImportError:  # pragma: no cover
     class SyncClientOptions:  # pylint: disable=too-few-public-methods
         def __init__(self, **kwargs):
             pass
+try:
+    from .env_loader import load_local_env
+except ImportError:  # pragma: no cover
+    from env_loader import load_local_env
+
+load_local_env()
+
 ALLOWED_ADMIN_ROLES = ("admin", "super_admin")
 _AUTH_SERVICE_VERSION = 7
 _EMAIL_RE = re.compile(

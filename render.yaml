@@ -1,0 +1,16 @@
+# render.yaml – Deploy NILM Admin Dashboard on Render
+# This file ensures the correct build and start commands are used.
+# Place it at the repository root (same level as app.py).
+
+services:
+  - type: web
+    name: nilm-dashboard
+    env: python
+    # Specify the exact Python version (optional if runtime.txt present)
+    # runtime: python-3.14.10
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "streamlit run app.py --server.port $PORT"
+    # Render injects $PORT automatically, Streamlit respects it.
+    # Ensure environment variables (SUPAis it needed BASE_URL, SUPABASE_KEY, JWT_SECRET, etc.) are set in the dashboard.
+    healthCheckPath: "/"
+    # Optional: set the number of instances, plan, etc. via the UI.
