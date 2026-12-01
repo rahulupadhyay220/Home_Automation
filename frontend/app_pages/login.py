@@ -5,6 +5,7 @@ from backend.auth_service import (
     is_supabase_configured,
     load_supabase_config,
     request_password_reset,
+    resolve_public_auth_url,
     update_user_password,
     verify_recovery_otp,
 )
@@ -160,9 +161,15 @@ with col_center:
                     "Sign in using the authorized Supabase Super Admin credentials."
                 )
 
+                _headers = getattr(getattr(st, "context", None), "headers", {}) or {}
+                _public_auth_url = resolve_public_auth_url(
+                    cfg.auth_url,
+                    host=str(_headers.get("host", "")),
+                    forwarded_proto=str(_headers.get("x-forwarded-proto", "")),
+                )
                 st.link_button(
                     "Continue to secure sign in",
-                    url=f"{cfg.auth_url.rstrip('/')}/auth/login",
+                    url=f"{_public_auth_url}/auth/login",
                     type="primary",
                     icon=":material/login:",
                     width="stretch",

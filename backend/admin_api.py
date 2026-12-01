@@ -114,10 +114,31 @@ def _public_supabase_config() -> SupabaseConfig:
     return SupabaseConfig(url=url, anon_key=anon_key)
 
 
-def _dashboard_url() -> str:
-    dashboard_url = os.getenv(
-        "NILM_DASHBOARD_URL", "http://127.0.0.1:8501"
-    ).strip()
+def _dashboard_url(request: Request | None = None) -> str:
+    configured = os.getenv("NILM_DASHBOARD_URL", "").strip()
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    dashboard_url = configured or render_url
+
+    if not dashboard_url and request is not None:
+        forwarded_host = (
+            request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+            or request.headers.get("host", "").strip()
+        )
+        host_only = urlsplit(f"//{forwarded_host}").hostname or "" if forwarded_host else ""
+        if forwarded_host and (
+            host_only not in {"localhost", "127.0.0.1", "::1"}
+            or request.headers.get("x-nilm-gateway") == "1"
+        ):
+            proto = (
+                request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+                or request.url.scheme.lower()
+            )
+            if proto in {"http", "https"}:
+                dashboard_url = f"{proto}://{forwarded_host}"
+
+    if not dashboard_url:
+        dashboard_url = "http://127.0.0.1:8501"
+
     parsed = urlsplit(dashboard_url)
     if (
         parsed.scheme not in {"http", "https"}
@@ -473,7 +494,7 @@ def auth_login(
             status_code=exc.status_code,
         )
 
-    response = RedirectResponse(_dashboard_url(), status_code=303)
+    response = RedirectResponse(_dashboard_url(request), status_code=303)
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
@@ -514,7 +535,7 @@ def auth_logout(request: Request) -> Response:
                     config=config,
                 )
 
-    response = RedirectResponse(_dashboard_url(), status_code=303)
+    response = RedirectResponse(_dashboard_url(request), status_code=303)
     response.headers["Cache-Control"] = "no-store"
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,

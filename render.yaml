@@ -6,7 +6,7 @@ services:
     name: nilm-dashboard
     runtime: python
     buildCommand: "pip install -r requirements.txt"
-    startCommand: "streamlit run frontend/app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true"
+    startCommand: "python -m backend.gateway"
     healthCheckPath: "/"
     # Set these Environment Variables in the Render dashboard:
     # - SUPABASE_URL

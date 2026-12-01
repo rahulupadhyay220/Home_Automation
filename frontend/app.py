@@ -27,6 +27,7 @@ from frontend.auth_guard import (
 from backend.auth_service import (
     get_supabase_user_details,
     load_supabase_config,
+    resolve_public_auth_url,
     update_own_profile,
 )
 
@@ -38,7 +39,12 @@ st.set_page_config(
 
 clear_legacy_browser_tokens()
 session = get_authenticated_admin()
-auth_url = load_supabase_config().auth_url.rstrip("/")
+_headers = getattr(getattr(st, "context", None), "headers", {}) or {}
+auth_url = resolve_public_auth_url(
+    load_supabase_config().auth_url,
+    host=str(_headers.get("host", "")),
+    forwarded_proto=str(_headers.get("x-forwarded-proto", "")),
+)
 logout_url = f"{auth_url}/auth/logout"
 
 if session is None:

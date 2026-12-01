@@ -77,6 +77,47 @@ class AuthOutcome:
     admin: AdminProfile | None = None
 
 
+def _is_loopback_hostname(hostname: str) -> bool:
+    clean = hostname.strip().lower().strip("[]")
+    return clean in {"localhost", "127.0.0.1", "::1"}
+
+
+def _is_loopback_url(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        return False
+    return bool(parsed.hostname and _is_loopback_hostname(parsed.hostname))
+
+
+def resolve_public_auth_url(
+    configured_url: str,
+    *,
+    host: str = "",
+    forwarded_proto: str = "",
+) -> str:
+    """Resolve the browser-reachable auth origin, avoiding loopback URLs on deployed hosts."""
+    cleaned = configured_url.strip().rstrip("/")
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+
+    if cleaned and not _is_loopback_url(cleaned):
+        return cleaned
+
+    host_value = host.split(",")[0].strip()
+    if host_value:
+        host_only = urlsplit(f"//{host_value}").hostname or ""
+        if host_only and not _is_loopback_hostname(host_only):
+            proto = forwarded_proto.split(",")[0].strip().lower()
+            if proto not in {"http", "https"}:
+                proto = "https" if ":" not in host_value else "http"
+            return f"{proto}://{host_value}"
+
+    if render_url and not _is_loopback_url(render_url):
+        return render_url
+
+    return cleaned or "http://127.0.0.1:8000"
+
+
 def load_supabase_config() -> SupabaseConfig:
     secrets_section: dict[str, Any] = {}
     try:
@@ -87,13 +128,16 @@ def load_supabase_config() -> SupabaseConfig:
     except Exception:
         secrets_section = {}
 
+    public_origin = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
     url = str(secrets_section.get("url") or os.getenv("SUPABASE_URL", "")).strip()
     anon_key = str(
         secrets_section.get("anon_key") or os.getenv("SUPABASE_ANON_KEY", "")
     ).strip()
     redirect_url = str(
         secrets_section.get("redirect_url")
-        or os.getenv("SUPABASE_REDIRECT_URL", "http://localhost:8501")
+        or os.getenv("SUPABASE_REDIRECT_URL")
+        or public_origin
+        or "http://localhost:8501"
     ).strip()
     admin_api_url = str(
         secrets_section.get("admin_api_url")
@@ -101,7 +145,9 @@ def load_supabase_config() -> SupabaseConfig:
     ).strip()
     auth_url = str(
         secrets_section.get("auth_url")
-        or os.getenv("NILM_AUTH_PUBLIC_URL", "http://127.0.0.1:8000")
+        or os.getenv("NILM_AUTH_PUBLIC_URL")
+        or public_origin
+        or "http://127.0.0.1:8000"
     ).strip()
     session_api_key = str(
         secrets_section.get("session_api_key")
