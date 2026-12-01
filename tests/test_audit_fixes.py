@@ -280,3 +280,55 @@ def test_admin_delete_endpoint_and_update_role_row_check(monkeypatch):
     )
     assert del_outcome.ok
     assert called_delete["url"] == f"http://127.0.0.1:8000/admin-users/{target_uuid}"
+
+
+def test_session_store_derives_fernet_for_long_custom_key_and_rejects_short(
+    monkeypatch, tmp_path
+):
+    db_path = tmp_path / "custom_key_sessions.sqlite3"
+    sid = new_session_id()
+    session = AuthSession(
+        access_token="access-token",
+        refresh_token="refresh-token",
+        admin=AdminProfile(
+            id="p1",
+            auth_user_id="11111111-1111-4111-8111-111111111111",
+            full_name="Admin",
+            email="admin@example.com",
+            role="admin",
+        ),
+    )
+    monkeypatch.setenv("NILM_SESSION_DB_PATH", str(db_path))
+    monkeypatch.setenv("NILM_SESSION_ENCRYPTION_KEY", "9f3b7c1d5e8a2f4b6c9d0e1a3b5ca3b5c7d9e1f2a4b6c8d0e2")
+    save_session(sid, session)
+    assert load_session(sid) == session
+
+    monkeypatch.setenv("NILM_SESSION_ENCRYPTION_KEY", "too-short")
+    with pytest.raises(RuntimeError, match="invalid"):
+        save_session(sid, session)
+
+
+def test_session_store_falls_back_when_configured_db_path_unwritable(
+    monkeypatch, tmp_path
+):
+    blocker_file = tmp_path / "not_a_dir"
+    blocker_file.write_text("x", encoding="utf-8")
+    unwritable_db = blocker_file / "sessions.sqlite3"
+    sid = new_session_id()
+    session = AuthSession(
+        access_token="access-token",
+        refresh_token="refresh-token",
+        admin=AdminProfile(
+            id="p1",
+            auth_user_id="11111111-1111-4111-8111-111111111111",
+            full_name="Admin",
+            email="admin@example.com",
+            role="admin",
+        ),
+    )
+    monkeypatch.setenv("NILM_SESSION_DB_PATH", str(unwritable_db))
+    monkeypatch.setenv(
+        "NILM_SESSION_ENCRYPTION_KEY", Fernet.generate_key().decode("ascii")
+    )
+    save_session(sid, session)
+    assert load_session(sid) == session
