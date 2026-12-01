@@ -18,9 +18,38 @@ _DATASET_PATH = (
 require_admin()
 
 
-@st.cache_data
+@st.cache_data(max_entries=4)
 def _load_dataset(path: str = str(_DATASET_PATH)) -> pd.DataFrame:
     return pd.read_csv(path)
+
+
+@st.cache_data(max_entries=4)
+def _compute_activation_counts(path: str, names: tuple[str, ...]) -> pd.DataFrame:
+    data = _load_dataset(path)
+    return pd.DataFrame(
+        {
+            "Appliance": list(names),
+            "Active Samples": [int(data[name].sum()) for name in names],
+        }
+    )
+
+
+@st.fragment
+def _render_dataset_sample(dataset_frame: pd.DataFrame) -> None:
+    st.subheader("Dataset sample")
+    row_limit = st.slider(
+        "Preview rows",
+        min_value=10,
+        max_value=200,
+        value=25,
+        step=5,
+        key="analytics_preview_rows",
+    )
+    st.dataframe(
+        dataset_frame.head(row_limit),
+        width="stretch",
+        alt="Preview of synthetic NILM training dataset",
+    )
 
 
 st.subheader("Dataset & model analytics")
@@ -37,7 +66,7 @@ except Exception as exc:
     )
     st.stop()
 
-appliance_names = list(RATINGS.keys())
+appliance_names = tuple(RATINGS.keys())
 
 kpi = st.grid(4, min_column_width=160, gap="small")
 kpi.metric("Dataset Rows", f"{len(df):,}", border=True)
@@ -45,12 +74,7 @@ kpi.metric("Mean Power", f"{df['Total_Power'].mean():.1f} W", border=True)
 kpi.metric("Peak Power", f"{df['Total_Power'].max():.1f} W", border=True)
 kpi.metric("Model Targets", str(len(bundle.get("targets", []))), border=True)
 
-activation_counts = pd.DataFrame(
-    {
-        "Appliance": appliance_names,
-        "Active Samples": [int(df[name].sum()) for name in appliance_names],
-    }
-)
+activation_counts = _compute_activation_counts(str(_DATASET_PATH), appliance_names)
 
 appliance_colors, _, _, _ = chart_theme_colors()
 accent_bar = appliance_colors["Fan"]
@@ -84,10 +108,4 @@ st.plotly_chart(
     alt="Histogram of total power distribution in training dataset",
 )
 
-st.subheader("Dataset sample")
-row_limit = st.slider("Preview rows", min_value=10, max_value=200, value=25, step=5)
-st.dataframe(
-    df.head(row_limit),
-    width="stretch",
-    alt="Preview of synthetic NILM training dataset",
-)
+_render_dataset_sample(df)

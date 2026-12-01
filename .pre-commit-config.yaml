@@ -3,7 +3,7 @@ repos:
     hooks:
       - id: check-secrets
         name: Check for populated secrets
-        entry: python scripts/check_secrets.py
+        entry: python -m scripts.check_secrets
         language: system
         pass_filenames: false
         always_run: true

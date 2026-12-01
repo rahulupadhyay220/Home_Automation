@@ -15,7 +15,12 @@ from backend.session_store import SESSION_COOKIE_NAME, SESSION_ID_PATTERN
 
 AUTH_SESSION_KEY = "nilm_admin_auth"
 SESSION_VERIFY_TTL_SECONDS = 30.0
-_AUTH_GUARD_VERSION = 2
+_SESSION_HTTP_CLIENT = httpx.Client(
+    timeout=15.0,
+    follow_redirects=False,
+    trust_env=False,
+    limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+)
 
 _LEGACY_TOKEN_CLEANUP_JS = """
 let cleanupDone = false
@@ -64,14 +69,11 @@ def _session_api_request(method: str, path: str, payload: dict) -> httpx.Respons
         _show_session_api_error("The persistent session API URL is invalid.")
 
     try:
-        return httpx.request(
+        return _SESSION_HTTP_CLIENT.request(
             method,
             f"{config.admin_api_url.rstrip('/')}{path}",
             headers={"X-NILM-Session-API-Key": config.session_api_key},
             json=payload,
-            timeout=15.0,
-            follow_redirects=False,
-            trust_env=False,
         )
     except httpx.HTTPError:
         _show_session_api_error(

@@ -1,9 +1,10 @@
 import streamlit as st
 
-from backend.auth_service import get_admin_settings, save_admin_settings
+from backend.auth_service import save_admin_settings
 from frontend.auth_guard import require_admin
+from frontend.data_cache import cached_admin_settings, clear_admin_settings_cache
 
-session = require_admin(force_verify=True)
+session = require_admin()
 admin = session.admin
 
 st.subheader("Admin profile & session")
@@ -17,11 +18,7 @@ with st.container(border=True):
 
 st.subheader("Platform defaults (persisted in Supabase)")
 try:
-    current_settings = get_admin_settings(
-        session.access_token,
-        session.refresh_token,
-        verified_session=session,
-    )
+    current_settings = cached_admin_settings(session)
 except Exception:
     st.error("Could not read admin settings. No changes were made.")
     st.stop()
@@ -57,7 +54,7 @@ with st.container(border=True):
             setting_id=current_settings.get("id"),
         )
         if outcome.ok:
-            st.cache_data.clear()
+            clear_admin_settings_cache()
             st.success(outcome.message, icon=":material/check_circle:")
         else:
             st.text(outcome.message)

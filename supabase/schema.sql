@@ -11,17 +11,19 @@ CREATE TABLE IF NOT EXISTS public.admins (
     full_name TEXT NOT NULL
         CONSTRAINT admins_full_name_length CHECK (char_length(full_name) BETWEEN 1 AND 100),
     email TEXT NOT NULL UNIQUE
-        CONSTRAINT admins_email_length CHECK (char_length(email) BETWEEN 3 AND 254),
+        CONSTRAINT admins_email_length CHECK (char_length(email) BETWEEN 3 AND 254)
+        CONSTRAINT admins_email_normalized CHECK (email = lower(btrim(email))),
     role TEXT NOT NULL DEFAULT 'admin' CHECK (role IN ('admin', 'super_admin')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_admins_auth_user_id ON public.admins (auth_user_id);
 CREATE INDEX IF NOT EXISTS idx_admins_role ON public.admins (role);
 
--- 2. Admin-only application settings table
+-- 2. Admin-only application settings table (enforced single global row)
 CREATE TABLE IF NOT EXISTS public.admin_settings (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    singleton_key BOOLEAN NOT NULL DEFAULT TRUE UNIQUE
+        CONSTRAINT admin_settings_singleton_true CHECK (singleton_key),
     default_tariff_inr NUMERIC(8, 2) NOT NULL DEFAULT 8.00
         CONSTRAINT admin_settings_tariff_range CHECK (
             default_tariff_inr BETWEEN 0 AND 999999.99
@@ -253,11 +255,12 @@ WITH CHECK (
 );
 
 DROP POLICY IF EXISTS "Admins can delete settings" ON public.admin_settings;
-CREATE POLICY "Admins can delete settings"
+DROP POLICY IF EXISTS "Super admins can delete settings" ON public.admin_settings;
+CREATE POLICY "Super admins can delete settings"
 ON public.admin_settings
 FOR DELETE
 TO authenticated
-USING (private.is_admin());
+USING (private.is_super_admin());
 
 DROP POLICY IF EXISTS "Super admins can read audit log" ON public.admin_audit;
 CREATE POLICY "Super admins can read audit log"

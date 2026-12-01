@@ -2,16 +2,11 @@ import os
 import numpy as np
 import pandas as pd
 
-if __package__:
-    from .appliances import RATINGS
-else:
-    from appliances import RATINGS
+from backend.appliances import RATINGS
 
 SEED = 42
 SAMPLE_COUNT = 5000
 ACTIVATION_PROB = 0.20
-
-APPLIANCES = RATINGS
 
 
 def generate_dataset(
@@ -20,7 +15,7 @@ def generate_dataset(
     ),
 ) -> pd.DataFrame:
     np.random.seed(SEED)
-    appliance_names = list(APPLIANCES.keys())
+    appliance_names = list(RATINGS.keys())
     rows = []
 
     for _ in range(SAMPLE_COUNT):
@@ -28,7 +23,7 @@ def generate_dataset(
         if not active:
             active.append(np.random.choice(appliance_names))
 
-        appliance_power = sum(APPLIANCES[name] for name in active)
+        appliance_power = sum(RATINGS[name] for name in active)
         total_power = max(appliance_power + np.random.normal(0, 15), 0.0)
         voltage = np.random.normal(230, 2)
         current = total_power / voltage if voltage > 0 else 0.0

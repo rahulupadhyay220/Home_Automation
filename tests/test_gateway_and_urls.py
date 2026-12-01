@@ -1,18 +1,20 @@
 import asyncio
+import re
 
 import httpx
 
-from NILM_Project.backend import admin_api, gateway
-from NILM_Project.backend.auth_service import (
+from backend import admin_api, gateway
+from backend.auth_service import (
     load_supabase_config,
     resolve_public_auth_url,
 )
 
 
-def test_resolve_public_auth_url_uses_public_request_host_instead_of_loopback(
+def test_resolve_public_auth_url_uses_trusted_public_host_instead_of_loopback(
     monkeypatch,
 ):
     monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.setenv("NILM_ALLOWED_HOSTS", "nilm-dashboard.onrender.com")
 
     resolved = resolve_public_auth_url(
         "http://127.0.0.1:8000",
@@ -21,6 +23,19 @@ def test_resolve_public_auth_url_uses_public_request_host_instead_of_loopback(
     )
 
     assert resolved == "https://nilm-dashboard.onrender.com"
+
+
+def test_resolve_public_auth_url_rejects_untrusted_host_header(monkeypatch):
+    monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.setenv("NILM_ALLOWED_HOSTS", "nilm-dashboard.onrender.com")
+
+    resolved = resolve_public_auth_url(
+        "http://127.0.0.1:8000",
+        host="evil.example",
+        forwarded_proto="https",
+    )
+
+    assert resolved == "http://127.0.0.1:8000"
 
 
 def test_resolve_public_auth_url_keeps_loopback_for_local_dev(monkeypatch):
@@ -48,9 +63,50 @@ def test_load_supabase_config_uses_render_external_url(monkeypatch):
     assert cfg.redirect_url == "https://nilm-dashboard.onrender.com"
 
 
-def test_dashboard_url_uses_forwarded_origin_when_unset(monkeypatch):
+def test_logout_flow_uses_trusted_forwarded_origin_and_requires_csrf(monkeypatch):
     monkeypatch.delenv("NILM_DASHBOARD_URL", raising=False)
     monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.setenv("NILM_ALLOWED_HOSTS", "nilm-dashboard.onrender.com")
+
+    async def check():
+        transport = httpx.ASGITransport(app=admin_api.app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="https://nilm-dashboard.onrender.com",
+        ) as client:
+            logout_page = await client.get(
+                "/auth/logout",
+                headers={"x-forwarded-proto": "https", "x-nilm-gateway": "1"},
+            )
+            csrf_token = re.search(
+                r'name="csrf_token" value="([^"]+)"',
+                logout_page.text,
+            ).group(1)
+            logout_post = await client.post(
+                "/auth/logout",
+                data={"csrf_token": csrf_token},
+                headers={"x-forwarded-proto": "https", "x-nilm-gateway": "1"},
+            )
+            rejected = await client.post(
+                "/auth/logout",
+                data={"csrf_token": "x" * 32},
+                headers={"x-forwarded-proto": "https", "x-nilm-gateway": "1"},
+            )
+            return logout_page, rejected, logout_post
+
+    logout_page, rejected, logout_post = asyncio.run(check())
+
+    assert logout_page.status_code == 200
+    assert 'action="/auth/logout"' in logout_page.text
+    assert rejected.status_code == 403
+    assert logout_post.status_code == 303
+    assert logout_post.headers["location"] == "https://nilm-dashboard.onrender.com"
+
+
+def test_dashboard_url_ignores_untrusted_forwarded_host(monkeypatch):
+    monkeypatch.delenv("NILM_DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("RENDER_EXTERNAL_URL", raising=False)
+    monkeypatch.setenv("NILM_ALLOWED_HOSTS", "nilm-dashboard.onrender.com")
 
     async def check():
         transport = httpx.ASGITransport(app=admin_api.app)
@@ -61,7 +117,8 @@ def test_dashboard_url_uses_forwarded_origin_when_unset(monkeypatch):
             return await client.get(
                 "/auth/logout",
                 headers={
-                    "host": "nilm-dashboard.onrender.com",
+                    "host": "evil.example",
+                    "x-forwarded-host": "evil.example",
                     "x-forwarded-proto": "https",
                     "x-nilm-gateway": "1",
                 },
@@ -69,11 +126,12 @@ def test_dashboard_url_uses_forwarded_origin_when_unset(monkeypatch):
 
     response = asyncio.run(check())
 
-    assert response.status_code == 303
-    assert response.headers["location"] == "https://nilm-dashboard.onrender.com"
+    assert response.status_code == 200
+    assert "http://127.0.0.1:8501" in response.text
+    assert "evil.example" not in response.text
 
 
-def test_gateway_routes_auth_blocks_internal_and_forwards_app():
+def test_gateway_routes_auth_blocks_internal_adds_security_headers():
     seen_targets: list[tuple[str, str, str]] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -116,6 +174,9 @@ def test_gateway_routes_auth_blocks_internal_and_forwards_app():
     assert len(auth_res.headers.get_list("set-cookie")) == 2
     assert home_res.status_code == 200
     assert home_res.text == "streamlit-home"
+    assert home_res.headers["x-frame-options"] == "DENY"
+    assert home_res.headers["x-content-type-options"] == "nosniff"
+    assert home_res.headers["strict-transport-security"] == "max-age=31536000"
     assert internal_res.status_code == 404
     assert admin_users_res.status_code == 404
     assert seen_targets == [

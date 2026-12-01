@@ -1,13 +1,14 @@
 import asyncio
+import atexit
 from contextlib import suppress
 import logging
 import os
 from pathlib import Path
 import secrets
 import signal
-import socket
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,10 +18,7 @@ import httpx
 import uvicorn
 import websockets
 
-if __package__:
-    from .env_loader import load_local_env
-else:
-    from env_loader import load_local_env
+from backend.env_loader import load_local_env
 
 load_local_env()
 
@@ -39,6 +37,12 @@ _HOP_BY_HOP_HEADERS = frozenset(
     }
 )
 _BLOCKED_PUBLIC_PREFIXES = ("/internal", "/admin-users")
+_GATEWAY_SECURITY_HEADERS: list[tuple[bytes, bytes]] = [
+    (b"x-frame-options", b"DENY"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+]
 
 
 def _is_blocked_public_path(path: str) -> bool:
@@ -103,6 +107,30 @@ async def _read_http_body(receive: Any) -> bytes:
     return b"".join(chunks)
 
 
+def _merge_security_headers(
+    raw_response_headers: list[tuple[bytes, bytes]],
+    *,
+    is_https: bool,
+) -> list[tuple[bytes, bytes]]:
+    existing_names = {name.lower() for name, _ in raw_response_headers}
+    headers = list(raw_response_headers)
+    for sec_name, sec_value in _GATEWAY_SECURITY_HEADERS:
+        if sec_name not in existing_names:
+            headers.append((sec_name, sec_value))
+    if is_https and b"strict-transport-security" not in existing_names:
+        headers.append((b"strict-transport-security", b"max-age=31536000"))
+    return headers
+
+
+def _is_https_request(scope: dict[str, Any]) -> bool:
+    if scope.get("scheme", "http").lower() == "https":
+        return True
+    for name, value in scope.get("headers", ()):
+        if name.lower() == b"x-forwarded-proto":
+            return value.decode("latin-1").split(",")[0].strip().lower() == "https"
+    return False
+
+
 async def _send_status(send: Any, status_code: int, message: bytes) -> None:
     await send(
         {
@@ -111,6 +139,7 @@ async def _send_status(send: Any, status_code: int, message: bytes) -> None:
             "headers": [
                 (b"content-type", b"text/plain; charset=utf-8"),
                 (b"content-length", str(len(message)).encode("ascii")),
+                *_GATEWAY_SECURITY_HEADERS,
             ],
         }
     )
@@ -151,9 +180,29 @@ def create_gateway_app(
     """Create the single-port ASGI gateway routing /auth/* to FastAPI and / to Streamlit."""
     auth_base = auth_origin.rstrip("/")
     app_base = app_origin.rstrip("/")
+    owns_client = http_client is None
+    shared_client = http_client or httpx.AsyncClient(
+        follow_redirects=False,
+        timeout=httpx.Timeout(60.0, connect=10.0),
+        limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        trust_env=False,
+    )
 
     async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
         scope_type = scope["type"]
+
+        if scope_type == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    if owns_client:
+                        await shared_client.aclose()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+            return
+
         path = scope.get("path", "/")
 
         if scope_type == "http":
@@ -176,24 +225,22 @@ def create_gateway_app(
                 client_host=client_host,
             )
 
-            owns_client = http_client is None
-            client = http_client or httpx.AsyncClient(
-                follow_redirects=False,
-                timeout=httpx.Timeout(60.0, connect=10.0),
-                trust_env=False,
-            )
             try:
-                async with client.stream(
+                async with shared_client.stream(
                     scope["method"],
                     target_url,
                     headers=headers,
                     content=body,
                 ) as upstream:
-                    response_headers = [
+                    filtered_headers = [
                         (name, value)
                         for name, value in upstream.headers.raw
                         if name.lower() not in _HOP_BY_HOP_HEADERS
                     ]
+                    response_headers = _merge_security_headers(
+                        filtered_headers,
+                        is_https=_is_https_request(scope),
+                    )
                     await send(
                         {
                             "type": "http.response.start",
@@ -225,9 +272,6 @@ def create_gateway_app(
             except httpx.HTTPError:
                 logger.exception("Upstream HTTP request failed for %s", path)
                 await _send_status(send, 502, b"Upstream service unavailable.")
-            finally:
-                if owns_client:
-                    await client.aclose()
             return
 
         if scope_type == "websocket":
@@ -352,8 +396,6 @@ def _prepare_child_env() -> dict[str, str]:
     else:
         env["PYTHONPATH"] = project_root_str
 
-    env.setdefault("NILM_ADMIN_API_URL", "http://127.0.0.1:8000")
-
     if len(env.get("NILM_SESSION_API_KEY", "").strip()) < 32:
         logger.warning(
             "NILM_SESSION_API_KEY is missing or too short; generating an ephemeral key for this instance."
@@ -369,15 +411,35 @@ def _prepare_child_env() -> dict[str, str]:
     return env
 
 
-def _wait_for_port(host: str, port: int, timeout_seconds: float = 30.0) -> None:
+def _wait_for_http_ready(url: str, timeout_seconds: float = 45.0) -> None:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         try:
-            with socket.create_connection((host, port), timeout=0.5):
+            response = httpx.get(url, timeout=1.0, trust_env=False)
+            if response.status_code == 200:
                 return
-        except OSError:
-            time.sleep(0.2)
-    raise RuntimeError(f"Timed out waiting for {host}:{port} to accept connections.")
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.25)
+    raise RuntimeError(f"Timed out waiting for readiness check at {url}.")
+
+
+def _watch_children(
+    procs: tuple[subprocess.Popen, ...],
+    stop_event: threading.Event,
+    exit_state: dict[str, int],
+) -> None:
+    while not stop_event.is_set():
+        for proc in procs:
+            code = proc.poll()
+            if code is not None:
+                logger.error("Child process PID %s exited unexpectedly with %s.", proc.pid, code)
+                exit_state["code"] = 1
+                stop_event.set()
+                with suppress(Exception):
+                    os.kill(os.getpid(), signal.SIGTERM)
+                return
+        stop_event.wait(2.0)
 
 
 def main() -> int:
@@ -387,13 +449,13 @@ def main() -> int:
 
     public_host = env.get("HOST", "0.0.0.0")
     public_port = int(env.get("PORT", "8501"))
-    auth_port = int(env.get("NILM_INTERNAL_AUTH_PORT", "8000"))
-    app_port = int(env.get("NILM_INTERNAL_APP_PORT", "8501"))
+    auth_port = int(env.get("NILM_INTERNAL_AUTH_PORT", "18000"))
+    app_port = int(env.get("NILM_INTERNAL_APP_PORT", "18501"))
     if public_port in {auth_port, app_port}:
-        # Keep internal loopback ports disjoint from Render's public $PORT.
-        auth_port = 18000
-        app_port = 18501
-        env["NILM_ADMIN_API_URL"] = f"http://127.0.0.1:{auth_port}"
+        auth_port = 18000 if public_port != 18000 else 18002
+        app_port = 18501 if public_port != 18501 else 18502
+
+    env["NILM_ADMIN_API_URL"] = f"http://127.0.0.1:{auth_port}"
 
     auth_cmd = [
         sys.executable,
@@ -421,8 +483,11 @@ def main() -> int:
 
     auth_proc = subprocess.Popen(auth_cmd, cwd=str(_PROJECT_ROOT), env=env)
     app_proc = subprocess.Popen(streamlit_cmd, cwd=str(_PROJECT_ROOT), env=env)
+    stop_event = threading.Event()
+    exit_state = {"code": 0}
 
     def _shutdown(*_args: Any) -> None:
+        stop_event.set()
         for proc in (app_proc, auth_proc):
             if proc.poll() is None:
                 proc.terminate()
@@ -433,12 +498,20 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
+    atexit.register(_shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
     try:
-        _wait_for_port("127.0.0.1", auth_port, timeout_seconds=30.0)
-        _wait_for_port("127.0.0.1", app_port, timeout_seconds=45.0)
+        _wait_for_http_ready(f"http://127.0.0.1:{auth_port}/internal/health", timeout_seconds=30.0)
+        _wait_for_http_ready(f"http://127.0.0.1:{app_port}/_stcore/health", timeout_seconds=45.0)
+        watcher = threading.Thread(
+            target=_watch_children,
+            args=((auth_proc, app_proc), stop_event, exit_state),
+            daemon=True,
+        )
+        watcher.start()
+
         gateway_app = create_gateway_app(
             auth_origin=f"http://127.0.0.1:{auth_port}",
             app_origin=f"http://127.0.0.1:{app_port}",
@@ -452,7 +525,7 @@ def main() -> int:
         )
     finally:
         _shutdown()
-    return 0
+    return exit_state["code"]
 
 
 if __name__ == "__main__":

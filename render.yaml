@@ -7,13 +7,15 @@ services:
     runtime: python
     buildCommand: "pip install -r requirements.txt"
     startCommand: "python -m backend.gateway"
-    healthCheckPath: "/"
+    healthCheckPath: "/_stcore/health"
+    # Mount a Persistent Disk (e.g. /var/data) and set NILM_SESSION_DB_PATH=/var/data/admin_sessions.sqlite3
     # Set these Environment Variables in the Render dashboard:
     # - SUPABASE_URL
     # - SUPABASE_ANON_KEY
     # - SUPABASE_SERVICE_ROLE_KEY
     # - NILM_SESSION_API_KEY
     # - NILM_SESSION_ENCRYPTION_KEY
-    # - NILM_DASHBOARD_URL
-    # - NILM_AUTH_PUBLIC_URL
+    # - NILM_ALLOWED_HOSTS=<your-app>.onrender.com
+    # - NILM_DASHBOARD_URL=https://<your-app>.onrender.com
+    # - NILM_AUTH_PUBLIC_URL=https://<your-app>.onrender.com
     # - NILM_AUTH_COOKIE_SECURE=true

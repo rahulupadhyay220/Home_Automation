@@ -1,4 +1,4 @@
-from NILM_Project.frontend.history import (
+from frontend.history import (
     MAX_HISTORY_POINTS,
     append_history_point,
     trim_history,

@@ -1,15 +1,14 @@
 from datetime import datetime
-import importlib
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from backend.auth_service import AuthSession, get_admin_settings
 from backend.nilm_engine import RATINGS, predict_appliances
 from frontend.auth_guard import require_admin
-from frontend import symbiote_toggle
+from frontend.data_cache import cached_admin_settings
 from frontend.history import append_history_point, trim_history
+from frontend.symbiote_toggle import symbiote_appliance_toggle
 from frontend.ui_theme import (
     APPLIANCE_ICONS,
     APPLIANCE_SLUGS,
@@ -17,34 +16,18 @@ from frontend.ui_theme import (
     style_plotly_fig,
 )
 
-if getattr(symbiote_toggle, "_COMPONENT_VERSION", None) != 9:
-    importlib.reload(symbiote_toggle)
-from frontend.symbiote_toggle import symbiote_appliance_toggle
-
 session = require_admin()
-
-
-@st.cache_data(ttl=60, show_spinner=False)
-def _cached_admin_settings(
-    _session: AuthSession,
-    auth_user_id: str,
-) -> dict:
-    del auth_user_id
-    return get_admin_settings(
-        _session.access_token,
-        _session.refresh_token,
-        verified_session=_session,
-    )
-
 
 if "history" not in st.session_state:
     st.session_state["history"] = []
 trim_history(st.session_state["history"])
 if "last_input_signature" not in st.session_state:
     st.session_state["last_input_signature"] = None
+if "last_sim_noise" not in st.session_state:
+    st.session_state["last_sim_noise"] = 0.0
 
 try:
-    saved_settings = _cached_admin_settings(session, session.admin.auth_user_id)
+    saved_settings = cached_admin_settings(session)
 except Exception:
     saved_settings = {"default_tariff_inr": 8.0, "high_load_threshold_w": 2000}
 
@@ -90,11 +73,21 @@ with st.sidebar:
     ):
         st.session_state["history"] = []
         st.session_state["last_input_signature"] = None
+        st.session_state["last_sim_noise"] = 0.0
 
 st.sidebar.caption("All readings are software simulated.")
 
 true_power = sum(RATINGS[name] for name in appliance_names if states[name])
-noise = np.random.normal(0, 3) if true_power > 0 else 0.0
+signature = (tuple(states[name] for name in appliance_names), round(voltage, 2))
+if true_power <= 0:
+    noise = 0.0
+    st.session_state["last_sim_noise"] = 0.0
+elif signature != st.session_state["last_input_signature"]:
+    noise = float(np.random.normal(0, 3))
+    st.session_state["last_sim_noise"] = noise
+else:
+    noise = float(st.session_state["last_sim_noise"])
+
 simulated_power = max(true_power + noise, 0.0)
 current = simulated_power / voltage if voltage > 0 else 0.0
 
@@ -121,7 +114,6 @@ else:
     results = {name: {"state": 0, "power": 0} for name in appliance_names}
 
 if prediction_error is None and results is not None:
-    signature = (tuple(states[name] for name in appliance_names), round(voltage, 2))
     if signature != st.session_state["last_input_signature"]:
         entry = {
             "Timestamp": datetime.now(),
@@ -132,11 +124,35 @@ if prediction_error is None and results is not None:
         append_history_point(st.session_state["history"], entry)
         st.session_state["last_input_signature"] = signature
 
+
+@st.fragment
+def _render_energy_analytics(est_power: int, rate_inr: float) -> None:
+    st.subheader("Energy analytics")
+    hours = st.slider(
+        "Estimated daily operating duration (hours)",
+        min_value=1,
+        max_value=24,
+        value=5,
+        key="energy_duration_hours",
+    )
+
+    daily_energy = (est_power * hours) / 1000
+    daily_cost = daily_energy * rate_inr
+    monthly_cost = daily_cost * 30
+
+    analytics_grid = st.grid(3, min_column_width=180, gap="small")
+    analytics_grid.metric("Daily Energy", f"{daily_energy:.2f} kWh", border=True)
+    analytics_grid.metric("Daily Cost", f"₹{daily_cost:.2f}", border=True)
+    analytics_grid.metric("Monthly Estimated Cost", f"₹{monthly_cost:.2f}", border=True)
+
+
 st.subheader("Appliance disaggregation")
 
 if prediction_error is not None:
     st.error(f"Model error: {prediction_error}")
-    st.info("Run generate_data.py and train_model.py first.")
+    st.info(
+        "Run `python -m backend.generate_data` and `python -m backend.train_model` first."
+    )
 elif simulated_power <= 0:
     st.info("Switch ON an appliance in the sidebar to start the simulation.")
 else:
@@ -180,22 +196,7 @@ else:
             alt="Bar chart of estimated power consumption by active appliance",
         )
 
-    st.subheader("Energy analytics")
-    hours = st.slider(
-        "Estimated daily operating duration (hours)",
-        min_value=1,
-        max_value=24,
-        value=5,
-    )
-
-    daily_energy = (estimated_power * hours) / 1000
-    daily_cost = daily_energy * tariff
-    monthly_cost = daily_cost * 30
-
-    analytics_grid = st.grid(3, min_column_width=180, gap="small")
-    analytics_grid.metric("Daily Energy", f"{daily_energy:.2f} kWh", border=True)
-    analytics_grid.metric("Daily Cost", f"₹{daily_cost:.2f}", border=True)
-    analytics_grid.metric("Monthly Estimated Cost", f"₹{monthly_cost:.2f}", border=True)
+    _render_energy_analytics(estimated_power, tariff)
 
     st.subheader("Energy alert")
     if simulated_power > high_load_threshold:

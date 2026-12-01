@@ -5,10 +5,10 @@ from pathlib import Path
 
 SENSITIVE_SETTING = re.compile(
     r"(?im)^\s*(?P<key>[A-Za-z0-9_.-]*"
-    r"(?:service[_-]?role|secret|password|token|private[_-]?key|api[_-]?key)"
-    r"[A-Za-z0-9_.-]*)\s*=\s*(?P<quote>[\"'])"
-    r"(?P<value>.*?)(?P=quote)\s*(?:#.*)?$"
+    r"(?:service[_-]?role|secret|password|token|private[_-]?key|api[_-]?key|encryption[_-]?key)"
+    r"[A-Za-z0-9_.-]*)\s*=\s*(?P<quote>[\"']?)(?P<value>[^\r\n#]*?)(?P=quote)\s*(?:#.*)?$"
 )
+INLINE_SECRET_VALUE = re.compile(r"\b(?:sb_secret_[A-Za-z0-9_-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})")
 PLACEHOLDERS = {
     "",
     "changeme",
@@ -20,13 +20,28 @@ PLACEHOLDERS = {
 
 
 def populated_sensitive_settings(text: str) -> list[tuple[int, str]]:
-    findings = []
+    findings: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
     for match in SENSITIVE_SETTING.finditer(text):
-        value = match.group("value").strip()
-        if value.lower() in PLACEHOLDERS or value.lower().startswith("your-"):
+        value = match.group("value").strip().strip("\"'")
+        lower_value = value.lower()
+        if (
+            not value
+            or lower_value in PLACEHOLDERS
+            or lower_value.startswith("your-")
+            or lower_value.startswith("<")
+        ):
             continue
-        findings.append((text.count("\n", 0, match.start()) + 1, match.group("key")))
-    return findings
+        line_no = text.count("\n", 0, match.start()) + 1
+        findings.append((line_no, match.group("key")))
+        seen_lines.add(line_no)
+
+    for match in INLINE_SECRET_VALUE.finditer(text):
+        line_no = text.count("\n", 0, match.start()) + 1
+        if line_no not in seen_lines:
+            findings.append((line_no, "embedded-secret"))
+            seen_lines.add(line_no)
+    return sorted(findings)
 
 
 def main() -> int:

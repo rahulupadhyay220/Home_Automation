@@ -3,8 +3,8 @@ from types import SimpleNamespace
 
 import httpx
 
-from NILM_Project.backend import admin_api, auth_service
-from NILM_Project.backend.auth_service import (
+from backend import admin_api, auth_service
+from backend.auth_service import (
     AdminProfile,
     AuthSession,
     SupabaseConfig,
@@ -12,7 +12,7 @@ from NILM_Project.backend.auth_service import (
     save_admin_settings,
     sign_in_admin,
 )
-from NILM_Project.scripts.check_secrets import populated_sensitive_settings
+from scripts.check_secrets import populated_sensitive_settings
 
 
 def post_admin_user(*, headers=None, payload):

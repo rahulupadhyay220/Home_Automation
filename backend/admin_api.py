@@ -1,8 +1,10 @@
-import html
+from collections import defaultdict, deque
 import logging
 import os
 import secrets
 import sqlite3
+import threading
+import time
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -13,52 +15,31 @@ from pydantic import BaseModel, Field
 from supabase import create_client
 from supabase.lib.client_options import SyncClientOptions
 
-if __package__:
-    from .env_loader import load_local_env
-    from .auth_service import (
-        AuthSession,
-        SupabaseConfig,
-        _clean_admin_name,
-        _valid_admin_name,
-        _valid_email,
-        create_supabase_client,
-        sign_in_admin,
-        sign_out_admin,
-        verify_admin_session,
-    )
-    from .session_store import (
-        SESSION_COOKIE_MAX_AGE,
-        SESSION_COOKIE_NAME,
-        SESSION_ID_LENGTH,
-        SESSION_ID_PATTERN,
-        delete_session,
-        load_session,
-        new_session_id,
-        save_session,
-    )
-else:
-    from env_loader import load_local_env
-    from auth_service import (
-        AuthSession,
-        SupabaseConfig,
-        _clean_admin_name,
-        _valid_admin_name,
-        _valid_email,
-        create_supabase_client,
-        sign_in_admin,
-        sign_out_admin,
-        verify_admin_session,
-    )
-    from session_store import (
-        SESSION_COOKIE_MAX_AGE,
-        SESSION_COOKIE_NAME,
-        SESSION_ID_LENGTH,
-        SESSION_ID_PATTERN,
-        delete_session,
-        load_session,
-        new_session_id,
-        save_session,
-    )
+from backend.auth_service import (
+    AuthSession,
+    SupabaseConfig,
+    _clean_admin_name,
+    _valid_admin_name,
+    _valid_email,
+    _valid_uuid,
+    create_supabase_client,
+    is_trusted_public_host,
+    sign_in_admin,
+    sign_out_admin,
+    verify_admin_session,
+)
+from backend.auth_templates import render_login_html, render_logout_html
+from backend.env_loader import load_local_env
+from backend.session_store import (
+    SESSION_COOKIE_MAX_AGE,
+    SESSION_COOKIE_NAME,
+    SESSION_ID_LENGTH,
+    SESSION_ID_PATTERN,
+    delete_session,
+    load_session,
+    new_session_id,
+    save_session,
+)
 
 load_local_env()
 
@@ -66,6 +47,18 @@ logger = logging.getLogger(__name__)
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 bearer_scheme = HTTPBearer(auto_error=False)
 LOGIN_CSRF_COOKIE_NAME = "nilm_login_csrf"
+
+_AUTH_CSP = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'"
+)
+_LOGIN_RATE_WINDOW_SECONDS = 300.0
+_LOGIN_MAX_ATTEMPTS_PER_KEY = 10
+_login_attempts: dict[str, deque[float]] = defaultdict(deque)
+_login_rate_lock = threading.Lock()
 
 
 class AdminCreateRequest(BaseModel):
@@ -103,6 +96,51 @@ class AuthSessionResponse(BaseModel):
     admin: AdminProfileResponse
 
 
+def _client_ip(request: Request) -> str:
+    forwarded_for = request.headers.get("x-forwarded-for", "").strip()
+    if forwarded_for:
+        return forwarded_for.split(",")[-1].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _prune_rate_buckets(now: float) -> float:
+    cutoff = now - _LOGIN_RATE_WINDOW_SECONDS
+    if len(_login_attempts) > 2048:
+        stale = [
+            k for k, vals in _login_attempts.items() if not vals or vals[-1] < cutoff
+        ]
+        for k in stale:
+            del _login_attempts[k]
+    return cutoff
+
+
+def _is_login_rate_limited(client_ip: str, clean_email: str) -> bool:
+    now = time.monotonic()
+    keys = (f"ip:{client_ip}", f"email:{clean_email}")
+    with _login_rate_lock:
+        cutoff = _prune_rate_buckets(now)
+        for key in keys:
+            bucket = _login_attempts[key]
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= _LOGIN_MAX_ATTEMPTS_PER_KEY:
+                return True
+    return False
+
+
+def _record_login_failure(client_ip: str, clean_email: str) -> None:
+    now = time.monotonic()
+    with _login_rate_lock:
+        _prune_rate_buckets(now)
+        _login_attempts[f"ip:{client_ip}"].append(now)
+        _login_attempts[f"email:{clean_email}"].append(now)
+
+
+def _clear_login_failures(clean_email: str) -> None:
+    with _login_rate_lock:
+        _login_attempts.pop(f"email:{clean_email}", None)
+
+
 def _public_supabase_config() -> SupabaseConfig:
     url = os.getenv("SUPABASE_URL", "").strip()
     anon_key = os.getenv("SUPABASE_ANON_KEY", "").strip()
@@ -120,21 +158,20 @@ def _dashboard_url(request: Request | None = None) -> str:
     dashboard_url = configured or render_url
 
     if not dashboard_url and request is not None:
-        forwarded_host = (
-            request.headers.get("x-forwarded-host", "").split(",")[0].strip()
-            or request.headers.get("host", "").strip()
+        forwarded_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        raw_host = request.headers.get("host", "").strip()
+        candidate_host = (
+            forwarded_host
+            if forwarded_host and request.headers.get("x-nilm-gateway") == "1"
+            else raw_host
         )
-        host_only = urlsplit(f"//{forwarded_host}").hostname or "" if forwarded_host else ""
-        if forwarded_host and (
-            host_only not in {"localhost", "127.0.0.1", "::1"}
-            or request.headers.get("x-nilm-gateway") == "1"
-        ):
+        if candidate_host and is_trusted_public_host(candidate_host):
             proto = (
                 request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
                 or request.url.scheme.lower()
             )
             if proto in {"http", "https"}:
-                dashboard_url = f"{proto}://{forwarded_host}"
+                dashboard_url = f"{proto}://{candidate_host}"
 
     if not dashboard_url:
         dashboard_url = "http://127.0.0.1:8501"
@@ -166,6 +203,53 @@ def _secure_cookie(request: Request) -> bool:
     )
 
 
+def _apply_auth_page_headers(
+    response: Response,
+    request: Request,
+    *,
+    csrf_token: str | None = None,
+) -> None:
+    response.headers.update(
+        {
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": _AUTH_CSP,
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "strict-origin-when-cross-origin",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+        }
+    )
+    if csrf_token is not None:
+        response.set_cookie(
+            key=LOGIN_CSRF_COOKIE_NAME,
+            value=csrf_token,
+            max_age=600,
+            path="/auth/",
+            secure=_secure_cookie(request),
+            httponly=True,
+            samesite="strict",
+        )
+
+
+def _clear_auth_cookies(response: Response, request: Request) -> None:
+    response.headers["Cache-Control"] = "no-store"
+    secure = _secure_cookie(request)
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        path="/",
+        secure=secure,
+        httponly=True,
+        samesite="strict",
+    )
+    response.delete_cookie(
+        key=LOGIN_CSRF_COOKIE_NAME,
+        path="/auth/",
+        secure=secure,
+        httponly=True,
+        samesite="strict",
+    )
+
+
 def _login_page_response(
     request: Request,
     *,
@@ -174,203 +258,17 @@ def _login_page_response(
     status_code: int = 200,
 ) -> HTMLResponse:
     csrf_token = secrets.token_urlsafe(32)
-    error_html = (
-        f'<p class="error">{html.escape(error)}</p>' if error else ""
-    )
-    body = f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
-  <title>NILM Admin Sign In</title>
-  <style>
-    :root {{
-      color-scheme: light;
-      --page: #f6f5f1;
-      --surface: #ffffff;
-      --surface-muted: #f7f8f5;
-      --text: #1c2421;
-      --muted: #6e7370;
-      --border: #e2e0d8;
-      --primary: #2b5b4e;
-      --primary-hover: #234a40;
-      --primary-contrast: #ffffff;
-      --focus-ring: rgba(43, 91, 78, 0.16);
-      --glow: rgba(43, 91, 78, 0.09);
-      --error: #6e2323;
-      --error-bg: #f9ebeb;
-      --error-border: #edceca;
-    }}
-    * {{ box-sizing: border-box; }}
-    body {{
-      display: grid;
-      min-height: 100vh;
-      margin: 0;
-      padding: 24px;
-      place-items: center;
-      background: radial-gradient(ellipse at 12% 8%, var(--glow), transparent 38%), var(--page);
-      color: var(--text);
-      font: 16px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    }}
-    main {{
-      width: min(100%, 456px);
-      padding: clamp(26px, 6vw, 40px);
-      border: 1px solid var(--border);
-      border-radius: 20px;
-      background: var(--surface);
-      box-shadow: 0 24px 70px rgba(28, 36, 33, 0.1);
-    }}
-    .brand {{
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      margin-bottom: 32px;
-    }}
-    .brand-mark {{
-      display: grid;
-      width: 44px;
-      height: 44px;
-      flex: 0 0 44px;
-      place-items: center;
-      border-radius: 14px;
-      background: var(--primary);
-      color: var(--primary-contrast);
-      font-size: 19px;
-      font-weight: 700;
-      letter-spacing: -0.04em;
-    }}
-    .brand-name, .brand-caption {{ display: block; }}
-    .brand-name {{ font-size: 14px; font-weight: 700; letter-spacing: 0.01em; }}
-    .brand-caption {{ color: var(--muted); font-size: 12px; }}
-    h1 {{
-      margin: 0 0 6px;
-      font-size: clamp(25px, 5vw, 30px);
-      font-weight: 650;
-      letter-spacing: -0.04em;
-      line-height: 1.2;
-    }}
-    .subtitle {{ margin: 0 0 26px; color: var(--muted); font-size: 14px; }}
-    .field {{ margin-top: 18px; }}
-    label {{
-      display: block;
-      margin-bottom: 7px;
-      font-size: 13px;
-      font-weight: 600;
-    }}
-    input {{
-      width: 100%;
-      min-height: 48px;
-      padding: 12px 14px;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      background: var(--surface-muted);
-      color: var(--text);
-      font: inherit;
-      font-size: 14px;
-      transition: border-color 140ms ease, box-shadow 140ms ease;
-    }}
-    input:hover {{ border-color: var(--primary); }}
-    input:focus-visible {{
-      border-color: var(--primary);
-      outline: 0;
-      box-shadow: 0 0 0 3px var(--focus-ring);
-    }}
-    button {{
-      width: 100%;
-      min-height: 48px;
-      margin-top: 25px;
-      padding: 12px 16px;
-      border: 0;
-      border-radius: 10px;
-      background: var(--primary);
-      color: var(--primary-contrast);
-      font: inherit;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background-color 140ms ease, box-shadow 140ms ease, transform 140ms ease;
-    }}
-    button:hover {{
-      background: var(--primary-hover);
-      box-shadow: 0 8px 18px rgba(43, 91, 78, 0.18);
-      transform: translateY(-1px);
-    }}
-    button:focus-visible {{
-      outline: 3px solid var(--focus-ring);
-      outline-offset: 3px;
-    }}
-    .error {{
-      margin: 0 0 18px;
-      padding: 11px 13px;
-      border: 1px solid var(--error-border);
-      border-radius: 10px;
-      background: var(--error-bg);
-      color: var(--error);
-      font-size: 13px;
-    }}
-    .secure-note {{
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      margin: 24px 0 0;
-      padding-top: 18px;
-      border-top: 1px solid var(--border);
-      color: var(--muted);
-      font-size: 12px;
-    }}
-    .secure-dot {{
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--primary);
-    }}
-    @media (max-width: 480px) {{
-      body {{ padding: 16px; }}
-      main {{ border-radius: 16px; }}
-      .brand {{ margin-bottom: 26px; }}
-    }}
-  </style>
-</head>
-<body>
-  <main aria-labelledby="login-title">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true">N</span>
-      <div>
-        <span class="brand-name">NILM Admin</span>
-        <span class="brand-caption">Management dashboard</span>
-      </div>
-    </div>
-    <h1 id="login-title">Welcome back</h1>
-    <p class="subtitle">Sign in to securely access the administrator dashboard.</p>
-    {error_html}
-    <form method="post" action="/auth/login" autocomplete="on">
-      <input type="hidden" name="csrf_token" value="{csrf_token}">
-      <div class="field">
-        <label for="email">Email address</label>
-        <input id="email" type="email" name="email" maxlength="254" value="{html.escape(email)}" required autocomplete="username">
-      </div>
-      <div class="field">
-        <label for="password">Password</label>
-        <input id="password" type="password" name="password" maxlength="128" required autocomplete="current-password">
-      </div>
-      <button type="submit">Sign in</button>
-    </form>
-    <p class="secure-note"><span class="secure-dot" aria-hidden="true"></span>Protected administrator access</p>
-  </main>
-</body>
-</html>"""
+    body = render_login_html(csrf_token=csrf_token, error=error, email=email)
     response = HTMLResponse(body, status_code=status_code)
-    response.headers["Cache-Control"] = "no-store"
-    response.set_cookie(
-        key=LOGIN_CSRF_COOKIE_NAME,
-        value=csrf_token,
-        max_age=600,
-        path="/auth/",
-        secure=_secure_cookie(request),
-        httponly=True,
-        samesite="strict",
-    )
+    _apply_auth_page_headers(response, request, csrf_token=csrf_token)
+    return response
+
+
+def _logout_page_response(request: Request, *, status_code: int = 200) -> HTMLResponse:
+    csrf_token = secrets.token_urlsafe(32)
+    body = render_logout_html(csrf_token=csrf_token, back_url=_dashboard_url(request))
+    response = HTMLResponse(body, status_code=status_code)
+    _apply_auth_page_headers(response, request, csrf_token=csrf_token)
     return response
 
 
@@ -438,6 +336,11 @@ def _delete_stored_session(session_id: str) -> None:
         ) from exc
 
 
+@app.get("/internal/health")
+def internal_health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
 @app.get("/auth/login", response_class=HTMLResponse)
 def auth_login_page(request: Request) -> HTMLResponse:
     return _login_page_response(request)
@@ -451,12 +354,22 @@ def auth_login(
     csrf_token: str = Form(min_length=20, max_length=128),
 ) -> Response:
     expected_csrf = request.cookies.get(LOGIN_CSRF_COOKIE_NAME, "")
-    if not secrets.compare_digest(csrf_token, expected_csrf):
+    if not expected_csrf or not secrets.compare_digest(csrf_token, expected_csrf):
         return _login_page_response(
             request,
             error="Form verification failed. Reload and try again.",
             email=email,
             status_code=403,
+        )
+
+    client_ip = _client_ip(request)
+    clean_email = email.strip().lower()
+    if _is_login_rate_limited(client_ip, clean_email):
+        return _login_page_response(
+            request,
+            error="Too many sign-in attempts. Wait a few minutes and try again.",
+            email=email,
+            status_code=429,
         )
 
     try:
@@ -471,12 +384,15 @@ def auth_login(
 
     outcome = sign_in_admin(email, password, config=config)
     if not outcome.ok or outcome.session is None:
+        _record_login_failure(client_ip, clean_email)
+        logger.info("auth_event=login_failure")
         return _login_page_response(
             request,
             error=outcome.message,
             email=email,
             status_code=401,
         )
+    _clear_login_failures(clean_email)
 
     session_id = new_session_id()
     try:
@@ -494,29 +410,43 @@ def auth_login(
             status_code=exc.status_code,
         )
 
+    logger.info("auth_event=login_success role=%s", outcome.session.admin.role)
     response = RedirectResponse(_dashboard_url(request), status_code=303)
     response.headers["Cache-Control"] = "no-store"
+    secure = _secure_cookie(request)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=session_id,
         max_age=SESSION_COOKIE_MAX_AGE,
         path="/",
-        secure=_secure_cookie(request),
+        secure=secure,
         httponly=True,
         samesite="strict",
     )
     response.delete_cookie(
         key=LOGIN_CSRF_COOKIE_NAME,
         path="/auth/",
-        secure=_secure_cookie(request),
+        secure=secure,
         httponly=True,
         samesite="strict",
     )
     return response
 
 
-@app.get("/auth/logout")
-def auth_logout(request: Request) -> Response:
+@app.get("/auth/logout", response_class=HTMLResponse)
+def auth_logout_page(request: Request) -> HTMLResponse:
+    return _logout_page_response(request)
+
+
+@app.post("/auth/logout")
+def auth_logout(
+    request: Request,
+    csrf_token: str = Form(min_length=20, max_length=128),
+) -> Response:
+    expected_csrf = request.cookies.get(LOGIN_CSRF_COOKIE_NAME, "")
+    if not expected_csrf or not secrets.compare_digest(csrf_token, expected_csrf):
+        return _logout_page_response(request, status_code=403)
+
     session_id = request.cookies.get(SESSION_COOKIE_NAME)
     if session_id and SESSION_ID_PATTERN.fullmatch(session_id):
         session = _load_stored_session(session_id)
@@ -535,22 +465,9 @@ def auth_logout(request: Request) -> Response:
                     config=config,
                 )
 
+    logger.info("auth_event=logout")
     response = RedirectResponse(_dashboard_url(request), status_code=303)
-    response.headers["Cache-Control"] = "no-store"
-    response.delete_cookie(
-        key=SESSION_COOKIE_NAME,
-        path="/",
-        secure=_secure_cookie(request),
-        httponly=True,
-        samesite="strict",
-    )
-    response.delete_cookie(
-        key=LOGIN_CSRF_COOKIE_NAME,
-        path="/auth/",
-        secure=_secure_cookie(request),
-        httponly=True,
-        samesite="strict",
-    )
+    _clear_auth_cookies(response, request)
     return response
 
 
@@ -654,7 +571,7 @@ def create_admin_client():
 
 def _require_super_admin(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-) -> str:
+) -> tuple[str, AuthSession]:
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=401, detail="Authentication required.")
     config, _ = _supabase_config()
@@ -663,14 +580,15 @@ def _require_super_admin(
         raise HTTPException(status_code=401, detail="Authentication required.")
     if session.admin.role != "super_admin":
         raise HTTPException(status_code=403, detail="Super-admin access required.")
-    return credentials.credentials
+    return credentials.credentials, session
 
 
 @app.post("/admin-users", response_model=AdminProfileResponse)
 def create_admin_user(
     request: AdminCreateRequest,
-    actor_access_token: str = Depends(_require_super_admin),
+    actor: tuple[str, AuthSession] = Depends(_require_super_admin),
 ) -> AdminProfileResponse:
+    actor_access_token, _ = actor
     config, _ = _supabase_config()
     clean_name = _clean_admin_name(request.full_name)
     clean_email = request.email.strip().lower()
@@ -738,3 +656,48 @@ def create_admin_user(
             status_code=502,
             detail="Administrator provisioning failed.",
         ) from exc
+
+
+@app.delete("/admin-users/{target_auth_user_id}", status_code=204)
+def remove_admin_user(
+    target_auth_user_id: str,
+    response: Response,
+    actor: tuple[str, AuthSession] = Depends(_require_super_admin),
+) -> Response:
+    actor_access_token, actor_session = actor
+    if not _valid_uuid(target_auth_user_id):
+        raise HTTPException(status_code=422, detail="Invalid administrator identifier.")
+    if target_auth_user_id == actor_session.admin.auth_user_id:
+        raise HTTPException(status_code=400, detail="You cannot remove your own account.")
+
+    config, _ = _supabase_config()
+    profile_client = create_supabase_client(config)
+    profile_client.postgrest.auth(actor_access_token)
+    try:
+        delete_resp = (
+            profile_client.table("admins")
+            .delete()
+            .eq("auth_user_id", target_auth_user_id)
+            .execute()
+        )
+    except Exception as exc:
+        logger.exception("Admin profile deletion failed.")
+        raise HTTPException(
+            status_code=502, detail="Administrator removal failed."
+        ) from exc
+
+    if not (delete_resp.data or []):
+        raise HTTPException(status_code=404, detail="Administrator account not found.")
+
+    service_client = create_admin_client()
+    try:
+        service_client.auth.admin.delete_user(target_auth_user_id)
+    except Exception as exc:
+        logger.exception("Failed deleting Supabase Auth user during admin revocation.")
+        raise HTTPException(
+            status_code=502,
+            detail="Administrator profile was removed, but auth user deletion failed.",
+        ) from exc
+
+    response.status_code = 204
+    return response

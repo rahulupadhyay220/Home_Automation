@@ -5,13 +5,13 @@ import sqlite3
 import httpx
 from cryptography.fernet import Fernet
 
-from NILM_Project.backend import admin_api
-from NILM_Project.backend.auth_service import (
+from backend import admin_api
+from backend.auth_service import (
     AdminProfile,
     AuthOutcome,
     AuthSession,
 )
-from NILM_Project.backend.session_store import (
+from backend.session_store import (
     delete_session,
     load_session,
     new_session_id,

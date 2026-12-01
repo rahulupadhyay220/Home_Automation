@@ -103,8 +103,8 @@ if configured:
         )
 else:
     st.warning(
-        "Supabase credentials are not configured yet. Copy `.streamlit/secrets.toml.example` "
-        "to `.streamlit/secrets.toml` and run `supabase/schema.sql` in your Supabase SQL Editor.",
+        "Supabase credentials are not configured yet. Set SUPABASE_URL and SUPABASE_ANON_KEY "
+        "in `.env` or environment variables, and apply `supabase/schema.sql` in your Supabase SQL Editor.",
         icon=":material/settings_suggest:",
     )
 
@@ -186,7 +186,7 @@ with col_center:
                 with st.form("forgot_password_form"):
                     reset_email = st.text_input(
                         "Registered email address",
-                        placeholder="rahulupadhyay0220@gmail.com",
+                        placeholder="admin@yourdomain.com",
                         disabled=not configured,
                     )
                     reset_req_submitted = st.form_submit_button(

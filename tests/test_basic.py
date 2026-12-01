@@ -1,7 +1,7 @@
 # Basic sanity tests for the Home Automation project
 
 import pytest
-from NILM_Project.backend.auth_service import (
+from backend.auth_service import (
     load_supabase_config,
     ALLOWED_ADMIN_ROLES,
 )

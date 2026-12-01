@@ -1,46 +1,39 @@
-import pandas as pd
 import streamlit as st
 
 from backend.auth_service import (
     ALLOWED_ADMIN_ROLES,
     delete_admin,
-    list_admins,
     register_admin,
     update_admin_role,
 )
 from frontend.auth_guard import require_admin
+from frontend.data_cache import cached_list_admins, clear_admins_cache
 
-session = require_admin(force_verify=True)
+session = require_admin()
 is_super_admin = session.admin.role == "super_admin"
 
 st.subheader("Administrator directory")
 st.caption("Manage Supabase administrator accounts and role-based access permissions.")
 
 try:
-    admins = list_admins(
-        session.access_token,
-        session.refresh_token,
-        verified_session=session,
-    )
+    admins = cached_list_admins(session)
 except Exception:
     st.error("Failed to load administrators. Please try again.")
     st.stop()
 
 if admins:
-    admin_df = pd.DataFrame(
-        [
-            {
-                "Full Name": adm.full_name,
-                "Email": adm.email,
-                "Role": adm.role,
-                "Auth User ID": adm.auth_user_id,
-                "Created At": adm.created_at,
-            }
-            for adm in admins
-        ]
-    )
+    admin_rows = [
+        {
+            "Full Name": adm.full_name,
+            "Email": adm.email,
+            "Role": adm.role,
+            "Auth User ID": adm.auth_user_id,
+            "Created At": adm.created_at,
+        }
+        for adm in admins
+    ]
     st.dataframe(
-        admin_df,
+        admin_rows,
         width="stretch",
         alt="Table of registered administrators and roles",
     )
@@ -80,6 +73,7 @@ with st.container(border=True):
             actor_refresh_token=session.refresh_token,
         )
         if outcome.ok:
+            clear_admins_cache()
             st.success(outcome.message, icon=":material/check_circle:")
             st.rerun()
         else:
@@ -114,6 +108,7 @@ if other_admins:
                     updated_role,
                 )
                 if outcome.ok:
+                    clear_admins_cache()
                     st.success(outcome.message)
                     st.rerun()
                 else:
@@ -126,6 +121,7 @@ if other_admins:
                     target.auth_user_id,
                 )
                 if outcome.ok:
+                    clear_admins_cache()
                     st.success(outcome.message)
                     st.rerun()
                 else:

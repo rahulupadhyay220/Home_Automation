@@ -1,4 +1,3 @@
-import importlib
 from pathlib import Path
 import sys
 
@@ -9,26 +8,16 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import streamlit as st
 
-from backend import auth_service
-
-if getattr(auth_service, "_AUTH_SERVICE_VERSION", None) != 7:
-    importlib.reload(auth_service)
-
-from frontend import auth_guard
-
-if getattr(auth_guard, "_AUTH_GUARD_VERSION", None) != 2:
-    importlib.reload(auth_guard)
-
-from frontend.auth_guard import (
-    clear_legacy_browser_tokens,
-    get_authenticated_admin,
-    set_auth_session,
-)
 from backend.auth_service import (
     get_supabase_user_details,
     load_supabase_config,
     resolve_public_auth_url,
     update_own_profile,
+)
+from frontend.auth_guard import (
+    clear_legacy_browser_tokens,
+    get_authenticated_admin,
+    set_auth_session,
 )
 
 st.set_page_config(
@@ -37,7 +26,10 @@ st.set_page_config(
     layout="wide",
 )
 
-clear_legacy_browser_tokens()
+if not st.session_state.get("_legacy_tokens_cleared"):
+    clear_legacy_browser_tokens()
+    st.session_state["_legacy_tokens_cleared"] = True
+
 session = get_authenticated_admin()
 _headers = getattr(getattr(st, "context", None), "headers", {}) or {}
 auth_url = resolve_public_auth_url(
@@ -156,7 +148,7 @@ else:
                     st.text(f"Last sign-in: {sb_user['last_sign_in_at'][:19]}")
                     st.text(f"Auth ID: {sb_user['auth_user_id']}")
                 except Exception as exc:
-                    st.text(f"Profile sync note: {exc}")
+                    st.text(f"Profile sync note: {type(exc).__name__}")
 
                 with st.form("header_profile_update_form"):
                     updated_name = st.text_input(

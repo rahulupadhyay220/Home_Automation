@@ -1,9 +1,6 @@
 import streamlit as st
 
-_COMPONENT_VERSION = 9
-LUCIDE_BASE_URL = "https://cdn.jsdelivr.net/npm/lucide-static@1.84.0/icons"
-
-LUCIDE_APPLIANCE_ICONS = {
+APPLIANCE_ICON_KEYS = {
     "Fan": "fan",
     "Light": "lightbulb",
     "TV": "tv",
@@ -87,17 +84,10 @@ _SYMBIOTE_CSS = """
     color: var(--st-text-color, #cbd5e1);
     transition: background 0.35s ease, color 0.35s ease, box-shadow 0.35s ease;
 }
-.sym-icon-mask {
+.sym-icon-svg {
     width: 18px;
     height: 18px;
     display: block;
-    background-color: currentColor;
-    -webkit-mask-size: contain;
-    mask-size: contain;
-    -webkit-mask-repeat: no-repeat;
-    mask-repeat: no-repeat;
-    -webkit-mask-position: center;
-    mask-position: center;
     transition: transform 0.35s ease;
 }
 .sym-card.is-on .sym-icon-box {
@@ -107,7 +97,7 @@ _SYMBIOTE_CSS = """
         inset 0 1px 1px rgba(255, 255, 255, 0.2),
         0 4px 12px rgba(0, 0, 0, 0.28);
 }
-.sym-card.is-on[data-icon="fan"] .sym-icon-mask {
+.sym-card.is-on[data-icon="fan"] .sym-icon-svg {
     animation: sym-spin 1.25s linear infinite;
 }
 @keyframes sym-spin {
@@ -256,9 +246,36 @@ _SYMBIOTE_CSS = """
         0 2px 8px rgba(0, 0, 0, 0.72),
         inset 0 1px 2px rgba(255, 255, 255, 0.34);
 }
+@media (prefers-reduced-motion: reduce) {
+    .sym-card,
+    .sym-icon-box,
+    .sym-icon-svg,
+    .sym-blob,
+    .sym-gloss,
+    .sym-drip,
+    .sym-knob {
+        transition: none;
+    }
+    .sym-card:hover {
+        transform: none;
+    }
+    .sym-card.is-on[data-icon="fan"] .sym-icon-svg {
+        animation: none;
+    }
+}
 """
 
 _SYMBIOTE_JS = """
+const ICON_PATHS = {
+  fan: '<path d="M10.827 16.379a6.082 6.082 0 0 1-8.618-7.002l5.412 1.45a6.082 6.082 0 0 1 7.002-8.618l-1.45 5.412a6.082 6.082 0 0 1 8.618 7.002l-5.412-1.45a6.082 6.082 0 0 1-7.002 8.618l1.45-5.412Z"/><path d="M12 12v.01"/>',
+  lightbulb: '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5"/><path d="M9 18h6"/><path d="M10 22h4"/>',
+  tv: '<rect width="20" height="15" x="2" y="7" rx="2" ry="2"/><polyline points="17 2 12 7 7 2"/>',
+  refrigerator: '<path d="M5 6a4 4 0 0 1 4-4h6a4 4 0 0 1 4 4v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6Z"/><path d="M5 10h14"/><path d="M15 7v6"/>',
+  "washing-machine": '<path d="M3 6h3"/><path d="M17 6h.01"/><rect width="18" height="20" x="3" y="2" rx="2"/><circle cx="12" cy="13" r="5"/><path d="M12 18a2.5 2.5 0 0 0 0-5 2.5 2.5 0 0 1 0-5"/>',
+  "air-vent": '<path d="M6 12H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 8h12"/><path d="M18.3 17.7a2.5 2.5 0 0 1-3.16 3.83 2.53 2.53 0 0 1-1.14-2V12"/><path d="M6.6 15.6A2 2 0 1 0 10 17v-5"/>',
+  power: '<path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/>'
+}
+
 export default function (component) {
   const { data, key, parentElement, setStateValue } = component
   if (!data) return
@@ -275,7 +292,7 @@ export default function (component) {
       <div class="sym-card" role="switch" tabindex="0" aria-checked="false">
         <div class="sym-left">
           <div class="sym-icon-box">
-            <span class="sym-icon-mask" aria-hidden="true"></span>
+            <svg class="sym-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>
           </div>
           <div class="sym-meta">
             <span class="sym-name"></span>
@@ -310,21 +327,19 @@ export default function (component) {
     card = mount.querySelector(".sym-card")
   }
 
-  const iconMask = card.querySelector(".sym-icon-mask")
+  const iconSvg = card.querySelector(".sym-icon-svg")
   const nameEl = card.querySelector(".sym-name")
   const subEl = card.querySelector(".sym-sub")
 
   const isOn = Boolean(data.on)
   const isDark = Boolean(data.isDark)
   const watts = Number(data.watts ?? 0)
-  const iconName = data.iconName || ""
-  const iconUrl = data.iconUrl || ""
+  const iconName = data.iconName || "power"
 
   card.dataset.icon = iconName
-  if (iconMask.dataset.url !== iconUrl && iconUrl) {
-    iconMask.style.webkitMaskImage = `url("${iconUrl}")`
-    iconMask.style.maskImage = `url("${iconUrl}")`
-    iconMask.dataset.url = iconUrl
+  if (iconSvg.dataset.icon !== iconName) {
+    iconSvg.innerHTML = ICON_PATHS[iconName] || ICON_PATHS.power
+    iconSvg.dataset.icon = iconName
   }
   nameEl.textContent = data.name || ""
   subEl.textContent = `${watts} W · ${isOn ? "ON" : "OFF"}`
@@ -367,8 +382,7 @@ def symbiote_appliance_toggle(
 ) -> bool:
     component_state = st.session_state.get(key, {})
     is_on = bool(component_state.get("on", initial_on))
-    icon_name = LUCIDE_APPLIANCE_ICONS.get(name, "power")
-    icon_url = f"{LUCIDE_BASE_URL}/{icon_name}.svg"
+    icon_name = APPLIANCE_ICON_KEYS.get(name, "power")
     is_dark = getattr(st.context.theme, "type", "light") == "dark"
 
     result = _SYMBIOTE_TOGGLE(
@@ -377,7 +391,6 @@ def symbiote_appliance_toggle(
             "name": name,
             "watts": watts,
             "iconName": icon_name,
-            "iconUrl": icon_url,
             "on": is_on,
             "isDark": is_dark,
         },
@@ -386,4 +399,3 @@ def symbiote_appliance_toggle(
         width="stretch",
     )
     return bool(result.on)
-

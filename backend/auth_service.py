@@ -1,177 +1,102 @@
-from dataclasses import dataclass
+from collections import defaultdict, deque
+import logging
 import math
-import os
-import re
-import uuid
+import threading
+import time
 from typing import Any
-from urllib.parse import urlsplit
 
 import httpx
+from supabase import Client, create_client
+from supabase.lib.client_options import SyncClientOptions
 
-try:
-    from supabase import Client, create_client
-    from supabase.lib.client_options import SyncClientOptions
-except ImportError:  # pragma: no cover
-    # Minimal stubs for test environment when the real supabase package is absent.
-    class Client:  # pylint: disable=too-few-public-methods
-        pass
-
-    def create_client(url: str, key: str, options=None):  # type: ignore
-        """Return a dummy client object. In production the real supabase client is used.
-        The tests only need the function to exist; they never call it.
-        """
-        return Client()
-
-    class SyncClientOptions:  # pylint: disable=too-few-public-methods
-        def __init__(self, **kwargs):
-            pass
-try:
-    from .env_loader import load_local_env
-except ImportError:  # pragma: no cover
-    from env_loader import load_local_env
-
-load_local_env()
-
-ALLOWED_ADMIN_ROLES = ("admin", "super_admin")
-_AUTH_SERVICE_VERSION = 7
-_EMAIL_RE = re.compile(
-    r"^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@"
-    r"[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?"
-    r"(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+$",
-    re.IGNORECASE,
+from backend.auth_validators import (
+    ALLOWED_ADMIN_ROLES,
+    AdminProfile,
+    AuthOutcome,
+    AuthSession,
+    SupabaseConfig,
+    _clean_admin_name,
+    _is_loopback_hostname,
+    _is_loopback_url,
+    _valid_admin_name,
+    _valid_email,
+    _valid_uuid,
+    _validate_admin_api_url,
+    allowed_public_hosts,
+    is_supabase_configured,
+    is_trusted_public_host,
+    load_supabase_config,
+    resolve_public_auth_url,
 )
 
+__all__ = [
+    "ALLOWED_ADMIN_ROLES",
+    "AdminProfile",
+    "AuthOutcome",
+    "AuthSession",
+    "SupabaseConfig",
+    "_clean_admin_name",
+    "_is_loopback_hostname",
+    "_is_loopback_url",
+    "_valid_admin_name",
+    "_valid_email",
+    "_valid_uuid",
+    "_validate_admin_api_url",
+    "allowed_public_hosts",
+    "create_supabase_client",
+    "delete_admin",
+    "exchange_auth_code",
+    "get_admin_settings",
+    "get_supabase_user_details",
+    "is_supabase_configured",
+    "is_trusted_public_host",
+    "list_admins",
+    "load_supabase_config",
+    "register_admin",
+    "request_password_reset",
+    "resolve_public_auth_url",
+    "save_admin_settings",
+    "sign_in_admin",
+    "sign_out_admin",
+    "update_admin_role",
+    "update_own_profile",
+    "update_user_password",
+    "verify_admin_session",
+    "verify_recovery_otp",
+]
 
-@dataclass(frozen=True)
-class SupabaseConfig:
-    url: str
-    anon_key: str
-    redirect_url: str = "http://localhost:8501"
-    admin_api_url: str = "http://127.0.0.1:8000"
-    auth_url: str = "http://127.0.0.1:8000"
-    session_api_key: str = ""
+logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class AdminProfile:
-    id: str
-    auth_user_id: str
-    full_name: str
-    email: str
-    role: str
-    created_at: str = ""
-
-
-@dataclass(frozen=True)
-class AuthSession:
-    access_token: str
-    refresh_token: str
-    admin: AdminProfile
-
-
-@dataclass(frozen=True)
-class AuthOutcome:
-    ok: bool
-    message: str
-    session: AuthSession | None = None
-    admin: AdminProfile | None = None
-
-
-def _is_loopback_hostname(hostname: str) -> bool:
-    clean = hostname.strip().lower().strip("[]")
-    return clean in {"localhost", "127.0.0.1", "::1"}
-
-
-def _is_loopback_url(value: str) -> bool:
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    return bool(parsed.hostname and _is_loopback_hostname(parsed.hostname))
-
-
-def resolve_public_auth_url(
-    configured_url: str,
-    *,
-    host: str = "",
-    forwarded_proto: str = "",
-) -> str:
-    """Resolve the browser-reachable auth origin, avoiding loopback URLs on deployed hosts."""
-    cleaned = configured_url.strip().rstrip("/")
-    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-
-    if cleaned and not _is_loopback_url(cleaned):
-        return cleaned
-
-    host_value = host.split(",")[0].strip()
-    if host_value:
-        host_only = urlsplit(f"//{host_value}").hostname or ""
-        if host_only and not _is_loopback_hostname(host_only):
-            proto = forwarded_proto.split(",")[0].strip().lower()
-            if proto not in {"http", "https"}:
-                proto = "https" if ":" not in host_value else "http"
-            return f"{proto}://{host_value}"
-
-    if render_url and not _is_loopback_url(render_url):
-        return render_url
-
-    return cleaned or "http://127.0.0.1:8000"
+_SUPABASE_HTTP_CLIENT = httpx.Client(
+    timeout=15.0,
+    limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+    follow_redirects=True,
+)
+_RESET_RATE_WINDOW_SECONDS = 300.0
+_RESET_MAX_ATTEMPTS = 5
+_reset_attempts: dict[str, deque[float]] = defaultdict(deque)
+_reset_rate_lock = threading.Lock()
 
 
-def load_supabase_config() -> SupabaseConfig:
-    secrets_section: dict[str, Any] = {}
-    try:
-        import streamlit as st
-
-        if "supabase" in st.secrets:
-            secrets_section = dict(st.secrets["supabase"])
-    except Exception:
-        secrets_section = {}
-
-    public_origin = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-    url = str(secrets_section.get("url") or os.getenv("SUPABASE_URL", "")).strip()
-    anon_key = str(
-        secrets_section.get("anon_key") or os.getenv("SUPABASE_ANON_KEY", "")
-    ).strip()
-    redirect_url = str(
-        secrets_section.get("redirect_url")
-        or os.getenv("SUPABASE_REDIRECT_URL")
-        or public_origin
-        or "http://localhost:8501"
-    ).strip()
-    admin_api_url = str(
-        secrets_section.get("admin_api_url")
-        or os.getenv("NILM_ADMIN_API_URL", "http://127.0.0.1:8000")
-    ).strip()
-    auth_url = str(
-        secrets_section.get("auth_url")
-        or os.getenv("NILM_AUTH_PUBLIC_URL")
-        or public_origin
-        or "http://127.0.0.1:8000"
-    ).strip()
-    session_api_key = str(
-        secrets_section.get("session_api_key")
-        or os.getenv("NILM_SESSION_API_KEY", "")
-    ).strip()
-
-    return SupabaseConfig(
-        url=url,
-        anon_key=anon_key,
-        redirect_url=redirect_url,
-        admin_api_url=admin_api_url,
-        auth_url=auth_url,
-        session_api_key=session_api_key,
-    )
-
-
-def is_supabase_configured(config: SupabaseConfig | None = None) -> bool:
-    cfg = config or load_supabase_config()
-    return bool(
-        cfg.url
-        and cfg.anon_key
-        and "your-project-ref" not in cfg.url
-        and "your-supabase-anon-key" not in cfg.anon_key
-    )
+def _is_reset_rate_limited(email_key: str) -> bool:
+    now = time.monotonic()
+    cutoff = now - _RESET_RATE_WINDOW_SECONDS
+    with _reset_rate_lock:
+        if len(_reset_attempts) > 1024:
+            stale = [
+                key
+                for key, times in _reset_attempts.items()
+                if not times or times[-1] < cutoff
+            ]
+            for key in stale:
+                del _reset_attempts[key]
+        bucket = _reset_attempts[email_key]
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= _RESET_MAX_ATTEMPTS:
+            return True
+        bucket.append(now)
+    return False
 
 
 def create_supabase_client(
@@ -180,57 +105,15 @@ def create_supabase_client(
     cfg = config or load_supabase_config()
     if not cfg.url or not cfg.anon_key:
         raise RuntimeError(
-            "Supabase credentials are not configured. Set [supabase] in .streamlit/secrets.toml or SUPABASE_URL / SUPABASE_ANON_KEY."
+            "Supabase credentials are not configured. Set SUPABASE_URL and SUPABASE_ANON_KEY in .env or environment variables."
         )
-    options = SyncClientOptions(auto_refresh_token=False, persist_session=False)
-    return create_client(cfg.url, cfg.anon_key, options=options)
-
-
-def _clean_admin_name(full_name: str) -> str:
-    return " ".join(full_name.split())
-
-
-def _valid_admin_name(full_name: str) -> bool:
-    return bool(
-        full_name
-        and len(full_name) <= 100
-        and not any(ord(char) < 32 or ord(char) == 127 for char in full_name)
+    options = SyncClientOptions(
+        auto_refresh_token=False,
+        persist_session=False,
+        httpx_client=_SUPABASE_HTTP_CLIENT,
+        postgrest_client_timeout=15.0,
     )
-
-
-def _valid_email(email: str) -> bool:
-    return len(email) <= 254 and bool(_EMAIL_RE.fullmatch(email))
-
-
-def _valid_uuid(value: str) -> bool:
-    try:
-        uuid.UUID(value)
-    except (ValueError, TypeError, AttributeError):
-        return False
-    return True
-
-
-def _validate_admin_api_url(value: str) -> bool:
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return False
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        return False
-    if parsed.scheme == "http" and parsed.hostname not in {
-        "localhost",
-        "127.0.0.1",
-        "::1",
-    }:
-        return False
-    return True
+    return create_client(cfg.url, cfg.anon_key, options=options)
 
 
 def _profile_from_row(row: dict[str, Any]) -> AdminProfile:
@@ -289,7 +172,10 @@ def sign_in_admin(
             {"email": clean_email, "password": password}
         )
     except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Authentication failed: {exc}")
+        logger.warning(
+            "Supabase password sign-in failed (%s)", type(exc).__name__, exc_info=True
+        )
+        return AuthOutcome(ok=False, message="Invalid email or password.")
 
     user = getattr(auth_response, "user", None)
     session = getattr(auth_response, "session", None)
@@ -299,13 +185,19 @@ def sign_in_admin(
     try:
         profile = _fetch_admin_profile(client, str(user.id), session.access_token)
     except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Admin role check failed: {exc}")
+        logger.warning(
+            "Admin profile verification failed (%s)", type(exc).__name__, exc_info=True
+        )
+        return AuthOutcome(
+            ok=False,
+            message="Unable to verify administrator privileges. Please try again.",
+        )
 
     if profile is None:
         try:
             client.auth.sign_out()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Cleanup sign_out failed after non-admin login: %s", type(exc).__name__)
         return AuthOutcome(
             ok=False,
             message="Access denied: this account is not an authorized administrator.",
@@ -402,7 +294,8 @@ def register_admin(
         ):
             raise ValueError("Invalid provisioning response.")
         profile = _profile_from_row(profile_data)
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("Admin provisioning API request failed (%s)", type(exc).__name__)
         return AuthOutcome(
             ok=False,
             message="Administrator provisioning failed. Check the admin API service.",
@@ -423,6 +316,11 @@ def request_password_reset(
     clean_email = email.strip().lower()
     if not _valid_email(clean_email):
         return AuthOutcome(ok=False, message="Enter a valid email address.")
+    if _is_reset_rate_limited(clean_email):
+        return AuthOutcome(
+            ok=False,
+            message="Too many password reset requests. Please wait a few minutes and try again.",
+        )
 
     cfg = config or load_supabase_config()
     if not is_supabase_configured(cfg):
@@ -435,8 +333,12 @@ def request_password_reset(
             {"redirect_to": cfg.redirect_url},
         )
     except Exception as exc:
+        logger.warning(
+            "Password reset dispatch failed (%s)", type(exc).__name__, exc_info=True
+        )
         return AuthOutcome(
-            ok=False, message=f"Failed to send password reset email: {exc}"
+            ok=False,
+            message="Unable to send password reset email right now. Please try again later.",
         )
 
     return AuthOutcome(
@@ -462,7 +364,8 @@ def exchange_auth_code(
         sess = getattr(resp, "session", None)
         if sess and getattr(sess, "access_token", None):
             return sess.access_token, sess.refresh_token or ""
-    except Exception:
+    except Exception as exc:
+        logger.warning("Recovery auth code exchange failed (%s)", type(exc).__name__)
         return None
     return None
 
@@ -487,7 +390,8 @@ def verify_recovery_otp(
         sess = getattr(resp, "session", None)
         if sess and getattr(sess, "access_token", None):
             return sess.access_token, sess.refresh_token or ""
-    except Exception:
+    except Exception as exc:
+        logger.warning("Recovery OTP verification failed (%s)", type(exc).__name__)
         return None
     return None
 
@@ -517,10 +421,14 @@ def update_user_password(
         client.auth.update_user({"password": new_password})
         try:
             client.auth.sign_out()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Post-password-reset sign_out failed: %s", type(exc).__name__)
     except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Password update failed: {exc}")
+        logger.warning("Password update failed (%s)", type(exc).__name__, exc_info=True)
+        return AuthOutcome(
+            ok=False,
+            message="Unable to update password. Request a fresh reset link and try again.",
+        )
 
     return AuthOutcome(
         ok=True,
@@ -596,11 +504,19 @@ def update_own_profile(
             client.auth.set_session(session.access_token, session.refresh_token)
         client.auth.update_user({"data": {"full_name": clean_name}})
         client.postgrest.auth(session.access_token)
-        client.table("admins").update({"full_name": clean_name}).eq(
-            "auth_user_id", session.admin.auth_user_id
-        ).execute()
+        resp = (
+            client.table("admins")
+            .update({"full_name": clean_name})
+            .eq("auth_user_id", session.admin.auth_user_id)
+            .execute()
+        )
+        if not (resp.data or []):
+            return AuthOutcome(ok=False, message="Profile record could not be updated.")
     except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Profile update failed: {exc}")
+        logger.warning("Profile update failed (%s)", type(exc).__name__, exc_info=True)
+        return AuthOutcome(
+            ok=False, message="Could not update profile right now. Please try again."
+        )
 
     updated_admin = AdminProfile(
         id=session.admin.id,
@@ -642,7 +558,8 @@ def verify_admin_session(
     try:
         user_resp = client.auth.get_user(active_access)
         user = getattr(user_resp, "user", None)
-    except Exception:
+    except Exception as exc:
+        logger.debug("Supabase get_user failed during session verify: %s", type(exc).__name__)
         user = None
 
     if user is None and active_refresh:
@@ -653,7 +570,8 @@ def verify_admin_session(
             if new_session and getattr(new_session, "access_token", None):
                 active_access = new_session.access_token
                 active_refresh = new_session.refresh_token or active_refresh
-        except Exception:
+        except Exception as exc:
+            logger.info("Supabase refresh_session failed (%s)", type(exc).__name__)
             return None
 
     if user is None:
@@ -661,7 +579,8 @@ def verify_admin_session(
 
     try:
         profile = _fetch_admin_profile(client, str(user.id), active_access)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Admin profile fetch failed (%s)", type(exc).__name__)
         return None
 
     if profile is None:
@@ -691,8 +610,8 @@ def sign_out_admin(
         if refresh_token:
             client.auth.set_session(access_token, refresh_token)
         client.auth.sign_out()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Supabase sign_out failed (%s)", type(exc).__name__)
 
 
 def list_admins(
@@ -744,11 +663,19 @@ def update_admin_role(
     client = create_supabase_client(cfg)
     client.postgrest.auth(session.access_token)
     try:
-        client.table("admins").update({"role": new_role}).eq(
-            "auth_user_id", target_auth_user_id
-        ).execute()
+        response = (
+            client.table("admins")
+            .update({"role": new_role})
+            .eq("auth_user_id", target_auth_user_id)
+            .execute()
+        )
+        if not (response.data or []):
+            return AuthOutcome(
+                ok=False, message="Administrator account not found or unchanged."
+            )
     except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Failed to update role: {exc}")
+        logger.warning("Role update failed (%s)", type(exc).__name__, exc_info=True)
+        return AuthOutcome(ok=False, message="Failed to update administrator role.")
     return AuthOutcome(ok=True, message="Administrator role updated.")
 
 
@@ -772,14 +699,27 @@ def delete_admin(
     if target_auth_user_id == session.admin.auth_user_id:
         return AuthOutcome(ok=False, message="You cannot remove your own account.")
 
-    client = create_supabase_client(cfg)
-    client.postgrest.auth(session.access_token)
     try:
-        client.table("admins").delete().eq(
-            "auth_user_id", target_auth_user_id
-        ).execute()
-    except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Failed to remove admin: {exc}")
+        if not _validate_admin_api_url(cfg.admin_api_url):
+            return AuthOutcome(
+                ok=False,
+                message="Admin provisioning API must use HTTPS or loopback HTTP.",
+            )
+        response = httpx.delete(
+            f"{cfg.admin_api_url.rstrip('/')}/admin-users/{target_auth_user_id}",
+            headers={"Authorization": f"Bearer {session.access_token}"},
+            timeout=15.0,
+            follow_redirects=False,
+        )
+        if response.status_code == 404:
+            return AuthOutcome(ok=False, message="Administrator account not found.")
+        response.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning("Admin removal failed (%s)", type(exc).__name__)
+        return AuthOutcome(
+            ok=False,
+            message="Failed to remove administrator. Check the admin API service.",
+        )
     return AuthOutcome(ok=True, message="Administrator access revoked.")
 
 
@@ -800,6 +740,7 @@ def get_admin_settings(
     response = (
         client.table("admin_settings")
         .select("id, default_tariff_inr, high_load_threshold_w, updated_at")
+        .order("updated_at", desc=True)
         .limit(1)
         .execute()
     )
@@ -854,9 +795,17 @@ def save_admin_settings(
     }
     try:
         if setting_id:
-            client.table("admin_settings").update(payload).eq("id", setting_id).execute()
+            resp = (
+                client.table("admin_settings")
+                .update(payload)
+                .eq("id", setting_id)
+                .execute()
+            )
         else:
-            client.table("admin_settings").insert(payload).execute()
+            resp = client.table("admin_settings").insert(payload).execute()
+        if not (resp.data or []):
+            return AuthOutcome(ok=False, message="Settings could not be saved.")
     except Exception as exc:
-        return AuthOutcome(ok=False, message=f"Failed to save settings: {exc}")
+        logger.warning("Failed to save admin settings (%s)", type(exc).__name__, exc_info=True)
+        return AuthOutcome(ok=False, message="Failed to save admin settings.")
     return AuthOutcome(ok=True, message="Admin settings saved.")
