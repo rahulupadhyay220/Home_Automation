@@ -1,5 +1,12 @@
 import importlib
 from pathlib import Path
+import sys
+
+_APP_DIR = Path(__file__).resolve().parent
+_PROJECT_ROOT = _APP_DIR.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
 import streamlit as st
 
 from backend import auth_service
@@ -22,8 +29,6 @@ from backend.auth_service import (
     load_supabase_config,
     update_own_profile,
 )
-
-_APP_DIR = Path(__file__).resolve().parent
 
 st.set_page_config(
     page_title="NILM Admin Portal",
